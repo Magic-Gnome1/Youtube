@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=600, height=600">
+<meta name="mrbd-web-app-capable" content="yes">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>My YouTube</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; width:600px; height:600px; overflow:hidden; background:#000; color:#fff; font:22px system-ui, sans-serif; }
+  form, #bar { display:flex; gap:8px; padding:8px; }
+  input { flex:1; min-width:0; }
+  input, button { font:inherit; color:#fff; background:#000; border:2px solid #666; border-radius:8px; padding:10px; }
+  :focus { outline:4px solid #4df; outline-offset:-4px; }
+  #status { margin:0; padding:4px 10px; color:#fd4; min-height:32px; }
+  #list { height:490px; overflow-y:auto; padding:0 8px; }
+  #list button { display:block; width:100%; text-align:left; margin-bottom:8px; }
+  #list small { display:block; color:#aaa; }
+  #list .blocked { border-style:dashed; color:#999; }
+  #watch { display:none; }
+  #player { width:600px; height:338px; }
+</style>
+</head>
+<body>
+
+<div id="browse">
+  <form id="search">
+    <input id="query" placeholder="Search YouTube" aria-label="Search">
+    <button>Search</button>
+  </form>
+  <div id="list"></div>
+</div>
+
+<div id="watch">
+  <div id="player"></div>
+  <div id="bar">
+    <button id="back10">-10s</button>
+    <button id="play">Play / Pause</button>
+    <button id="fwd10">+10s</button>
+  </div>
+</div>
+
+<p id="status" role="status"></p>
+
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = text => $('status').textContent = text;
+
+// Your API key is saved on this device only. Never type it into this file.
+const fromLink = new URLSearchParams(location.hash.slice(1)).get('key');
+if (fromLink) localStorage.setItem('ytKey', fromLink);
+let key = localStorage.getItem('ytKey');
+if (!key) {
+  $('query').placeholder = 'Paste API key, then Enter';
+  say('One-time setup: enter your YouTube API key.');
+}
+$('query').focus();
+
+async function api(path, params) {
+  const url = `https://www.googleapis.com/youtube/v3/${path}?` +
+    new URLSearchParams({ ...params, key });
+  const res = await fetch(url);
+  const data = await res.json();
+  if (!res.ok) {
+    const reason = data.error?.errors?.[0]?.reason || data.error?.message;
+    throw new Error(`Search error ${res.status}: ${reason}`);
+  }
+  return data.items;
+}
+
+$('search').onsubmit = async e => {
+  e.preventDefault();
+  const q = $('query').value.trim();
+  if (!q) return;
+  if (!key) {
+    key = q;
+    localStorage.setItem('ytKey', key);
+    $('query').value = '';
+    $('query').placeholder = 'Search YouTube';
+    return say('Key saved. Now search.');
+  }
+  say('Searching…');
+  try {
+    // No embeddable filter, so results aren't silently removed.
+    const found = await api('search', {
+      part: 'id', type: 'video', q, maxResults: 25,
+      regionCode: 'US', relevanceLanguage: 'en', safeSearch: 'none'
+    });
+    if (!found.length) return say('No results.');
+    const videos = await api('videos', {
+      part: 'snippet,status,contentDetails',
+      id: found.map(v => v.id.videoId).join(',')
+    });
+    show(videos);
+  } catch (err) {
+    say(err.message);
+  }
+};
+
+function show(videos) {
+  $('list').replaceChildren(...videos.map(v => {
+    const age = v.contentDetails.contentRating?.ytRating === 'ytAgeRestricted';
+    const blocked = !v.status.embeddable ? 'Phone only: embedding off'
+                  : age ? 'Phone only: age-restricted' : '';
+    const button = document.createElement('button');
+    const info = document.createElement('small');
+    info.textContent = blocked || v.snippet.channelTitle;
+    button.append(v.snippet.title, info);
+    if (blocked) button.className = 'blocked';
+    button.onclick = () => blocked ? say(blocked) : watch(v.id);
+    return button;
+  }));
+  say('');
+  $('list').firstChild?.focus();
+}
+
+const errors = {
+  2: 'Bad video ID.',
+  5: 'The player could not play this video.',
+  100: 'Video is private or removed.',
+  101: 'Owner does not allow embedding.',
+  150: 'Owner does not allow embedding.',
+  153: 'YouTube could not tell which site is embedding. Use your https:// address.'
+};
+
+let player, lastItem;
+
+function watch(id) {
+  if (!window.YT?.Player) return say('Player still loading. Try again.');
+  lastItem = document.activeElement;
+  history.pushState({ watching: true }, '');
+  $('browse').style.display = 'none';
+  $('watch').style.display = 'block';
+  say('');
+  $('play').focus();
+  player = new YT.Player('player', {
+    width: 600, height: 338, videoId: id,
+    playerVars: { playsinline: 1, origin: location.origin },
+    events: {
+      onReady: e => e.target.playVideo(),
+      onError: e => say(`Error ${e.data}: ${errors[e.data] || 'Unknown error.'}`)
+    }
+  });
+}
+
+// The glasses' back gesture (or browser Back) returns to results.
+window.onpopstate = () => {
+  player?.destroy();
+  player = null;
+  $('watch').style.display = 'none';
+  $('browse').style.display = 'block';
+  say('');
+  lastItem?.focus();
+};
+
+$('play').onclick = () => {
+  if (!player?.getPlayerState) return;
+  player.getPlayerState() === 1 ? player.pauseVideo() : player.playVideo();
+};
+const skip = s => player?.seekTo && player.seekTo(player.getCurrentTime() + s, true);
+$('back10').onclick = () => skip(-10);
+$('fwd10').onclick = () => skip(10);
+
+// Arrow keys move the highlight; Enter presses the highlighted button.
+document.addEventListener('keydown', e => {
+  const step = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[e.key];
+  if (!step) return;
+  const items = [...document.querySelectorAll('input, button')]
+    .filter(el => el.offsetParent);
+  const next = items[items.indexOf(document.activeElement) + step];
+  if (next) {
+    e.preventDefault();
+    next.focus();
+    next.scrollIntoView({ block: 'nearest' });
+  }
+});
+</script>
+</body>
+</html>
