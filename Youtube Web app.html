@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=600, height=600">
+<meta name="mrbd-web-app-capable" content="yes">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>My YouTube</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; width:600px; height:600px; overflow:hidden; background:#000; color:#fff; font:22px system-ui, sans-serif; }
+  form, #bar { display:flex; gap:8px; padding:8px; }
+  input { flex:1; min-width:0; }
+  input, button { font:inherit; color:#fff; background:#000; border:2px solid #666; border-radius:8px; padding:10px; }
+  :focus { outline:4px solid #4df; outline-offset:-4px; }
+  #status { margin:0; padding:4px 10px; color:#fd4; min-height:32px; }
+  #search { flex-wrap:wrap; }
+  #query { flex-basis:100%; height:90px; font-size:30px; text-align:center; border-color:#4df; }
+  #search button { flex:1; }
+  #list { height:390px; overflow-y:auto; padding:0 8px; }
+  #list button { display:block; width:100%; text-align:left; margin-bottom:8px; }
+  #list small { display:block; color:#aaa; }
+  #list .blocked { border-style:dashed; color:#999; }
+  #watch { display:none; }
+  #player { width:600px; height:338px; }
+</style>
+</head>
+<body>
+
+<div id="browse">
+  <form id="search">
+    <input id="query" placeholder="🎤 Pinch, then speak" aria-label="Search by voice or typing">
+    <button>Search</button>
+    <button type="button" id="subs">Subs</button>
+  </form>
+  <div id="list"></div>
+</div>
+
+<div id="watch">
+  <div id="player"></div>
+  <div id="bar">
+    <button id="back10">-10s</button>
+    <button id="play">Play / Pause</button>
+    <button id="fwd10">+10s</button>
+  </div>
+</div>
+
+<p id="status" role="status"></p>
+
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = text => $('status').textContent = text;
+
+// Secrets come from the link (#key=…&cid=…&secret=…) and stay on this device.
+const link = new URLSearchParams(location.hash.slice(1));
+for (const name of ['key', 'cid', 'secret'])
+  if (link.get(name)) localStorage.setItem(name, link.get(name));
+const saved = name => localStorage.getItem(name);
+if (!saved('key')) {
+  $('query').placeholder = 'Paste API key, then Enter';
+  say('One-time setup: enter your YouTube API key.');
+}
+$('query').focus();
+
+async function api(path, params, token) {
+  const query = new URLSearchParams(token ? params : { ...params, key: saved('key') });
+  const res = await fetch(`https://www.googleapis.com/youtube/v3/${path}?${query}`,
+    token ? { headers: { Authorization: 'Bearer ' + token } } : {});
+  const data = await res.json();
+  if (!res.ok) throw new Error(`YouTube error ${res.status}: ${data.error?.errors?.[0]?.reason || data.error?.message}`);
+  return data;
+}
+
+function entry(title, note, onclick, blocked) {
+  const button = document.createElement('button');
+  const info = document.createElement('small');
+  info.textContent = note;
+  button.append(title, info);
+  if (blocked) button.className = 'blocked';
+  button.onclick = onclick;
+  return button;
+}
+
+async function videoEntries(ids) {
+  if (!ids.length) return [];
+  const data = await api('videos', { part: 'snippet,status,contentDetails', id: ids.join(',') });
+  return data.items.map(v => {
+    const blocked = !v.status.embeddable ? 'Phone only: embedding off'
+      : v.contentDetails.contentRating?.ytRating === 'ytAgeRestricted' ? 'Phone only: age-restricted' : '';
+    return entry(v.snippet.title, blocked || v.snippet.channelTitle,
+      () => blocked ? say(blocked) : watch(v.id), blocked);
+  });
+}
+
+const channelEntry = (id, title) => entry(title, 'Channel: see videos', () =>
+  openList(async page => {
+    const data = await api('playlistItems', { part: 'contentDetails', maxResults: 25,
+      playlistId: 'UU' + id.slice(2), ...page });
+    return [await videoEntries(data.items.map(i => i.contentDetails.videoId)), data.nextPageToken];
+  }));
+
+// Loads one page into the list, with a "More results" button when there is another.
+let busy = false;
+async function fill(load, token, replace) {
+  if (busy) return;
+  busy = true;
+  say('Loading…');
+  try {
+    const [items, next] = await load(token ? { pageToken: token } : {});
+    if (replace) $('list').replaceChildren();
+    $('more')?.remove();
+    $('list').append(...items);
+    if (next) {
+      const more = entry('More results', '', () => fill(load, next));
+      more.id = 'more';
+      $('list').append(more);
+    }
+    say(items.length ? '' : 'No results.');
+    items[0]?.focus();
+  } catch (err) {
+    say(err.message);
+  }
+  busy = false;
+}
+
+// Back gesture: each new screen remembers how to undo itself.
+const undo = [];
+function remember(restore) {
+  undo.push(restore);
+  history.pushState({}, '');
+}
+window.onpopstate = () => { undo.pop()?.(); say(''); };
+
+function openList(load) {
+  if (busy) return;
+  const old = [...$('list').children], focused = document.activeElement;
+  remember(() => { $('list').replaceChildren(...old); focused.focus(); });
+  fill(load, null, true);
+}
+
+$('search').onsubmit = e => {
+  e.preventDefault();
+  const q = $('query').value.trim();
+  if (!q) return;
+  if (!saved('key')) {
+    localStorage.setItem('key', q);
+    $('query').value = '';
+    $('query').placeholder = '🎤 Pinch, then speak';
+    return say('Key saved. Now search.');
+  }
+  fill(async page => {
+    const data = await api('search', { part: 'snippet', type: 'video,channel', q, maxResults: 25,
+      regionCode: 'US', relevanceLanguage: 'en', safeSearch: 'none', ...page });
+    const videos = await videoEntries(data.items.map(i => i.id.videoId).filter(Boolean));
+    const channels = data.items.filter(i => i.id.channelId)
+      .map(i => channelEntry(i.id.channelId, i.snippet.channelTitle));
+    return [[...channels, ...videos], data.nextPageToken];
+  }, null, true);
+};
+
+// Search as soon as dictated (or typed) text is committed; no extra button press.
+$('query').onchange = () => { if ($('query').value.trim()) $('search').requestSubmit(); };
+
+// Google sign-in for TVs and limited-input devices.
+async function google(path, params) {
+  const res = await fetch('https://oauth2.googleapis.com/' + path, {
+    method: 'POST', body: new URLSearchParams({ client_id: saved('cid'), ...params }) });
+  return res.json();
+}
+
+let access, expires = 0, signingIn = false;
+async function getToken() {
+  if (Date.now() < expires) return access;
+  let data;
+  if (saved('refresh')) {
+    data = await google('token', { client_secret: saved('secret'),
+      refresh_token: saved('refresh'), grant_type: 'refresh_token' });
+    if (data.error === 'invalid_grant') localStorage.removeItem('refresh');
+  } else {
+    const code = await google('device/code', { scope: 'https://www.googleapis.com/auth/youtube.readonly' });
+    if (!code.user_code) throw new Error('Sign-in error: ' + (code.error || code.error_code));
+    say(`On your phone, open google.com/device and enter ${code.user_code}`);
+    let wait = code.interval || 5;
+    const end = Date.now() + code.expires_in * 1000;
+    do {
+      await new Promise(r => setTimeout(r, wait * 1000));
+      data = await google('token', { client_secret: saved('secret'), device_code: code.device_code,
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code' });
+      if (data.error === 'slow_down') wait += 5;
+    } while (Date.now() < end && ['authorization_pending', 'slow_down'].includes(data.error));
+  }
+  if (!data.access_token) throw new Error('Sign-in error: ' + data.error + '. Press Subs to retry.');
+  if (data.refresh_token) localStorage.setItem('refresh', data.refresh_token);
+  access = data.access_token;
+  expires = Date.now() + (data.expires_in - 60) * 1000;
+  return access;
+}
+
+$('subs').onclick = async () => {
+  if (!saved('cid') || !saved('secret')) return say('Add cid and secret to your app link first.');
+  if (signingIn) return;
+  signingIn = true;
+  try {
+    await getToken();
+    openList(async page => {
+      const data = await api('subscriptions', { part: 'snippet', mine: true,
+        order: 'alphabetical', maxResults: 50, ...page }, await getToken());
+      return [data.items.map(i => channelEntry(i.snippet.resourceId.channelId, i.snippet.title)), data.nextPageToken];
+    });
+  } catch (err) {
+    say(err.message);
+  }
+  signingIn = false;
+};
+
+const errors = {
+  2: 'Bad video ID.',
+  5: 'The player could not play this video.',
+  100: 'Video is private or removed.',
+  101: 'Owner does not allow embedding.',
+  150: 'Owner does not allow embedding.',
+  153: 'YouTube could not tell which site is embedding. Use your https:// address.'
+};
+
+let player, lastItem;
+
+function watch(id) {
+  if (!window.YT?.Player) return say('Player still loading. Try again.');
+  lastItem = document.activeElement;
+  remember(closePlayer);
+  $('browse').style.display = 'none';
+  $('watch').style.display = 'block';
+  say('');
+  $('play').focus();
+  player = new YT.Player('player', {
+    width: 600, height: 338, videoId: id,
+    playerVars: { playsinline: 1, origin: location.origin },
+    events: {
+      onReady: e => e.target.playVideo(),
+      onError: e => say(`Error ${e.data}: ${errors[e.data] || 'Unknown error.'}`)
+    }
+  });
+}
+
+function closePlayer() {
+  player?.destroy();
+  player = null;
+  $('watch').style.display = 'none';
+  $('browse').style.display = 'block';
+  lastItem?.focus();
+}
+
+$('play').onclick = () => {
+  if (!player?.getPlayerState) return;
+  player.getPlayerState() === 1 ? player.pauseVideo() : player.playVideo();
+};
+const skip = s => player?.seekTo && player.seekTo(player.getCurrentTime() + s, true);
+$('back10').onclick = () => skip(-10);
+$('fwd10').onclick = () => skip(10);
+
+// Arrow keys move the highlight; Enter presses the highlighted button.
+document.addEventListener('keydown', e => {
+  const step = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[e.key];
+  if (!step) return;
+  const items = [...document.querySelectorAll('input, button')]
+    .filter(el => el.offsetParent);
+  const next = items[items.indexOf(document.activeElement) + step];
+  if (next) {
+    e.preventDefault();
+    next.focus();
+    next.scrollIntoView({ block: 'nearest' });
+  }
+});
+</script>
+</body>
+</html>
